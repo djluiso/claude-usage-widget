@@ -20,6 +20,7 @@
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -66,6 +67,15 @@ pub struct Snapshot {
     pub status: Status,
     /// The last good numbers, kept while later fetches fail.
     pub limits: Option<Limits>,
+    /// `claude auth login` is running (started from the drawer's Sign in).
+    pub signing_in: bool,
+}
+
+impl Snapshot {
+    /// The login is gone or expired: a fresh sign-in is needed.
+    pub fn needs_sign_in(&self) -> bool {
+        matches!(self.status, Status::Expired | Status::NoLogin)
+    }
 }
 
 impl Default for Snapshot {
@@ -73,6 +83,7 @@ impl Default for Snapshot {
         Snapshot {
             status: Status::Off,
             limits: None,
+            signing_in: false,
         }
     }
 }
@@ -456,10 +467,57 @@ fn fetch(token: &str) -> Result<String, String> {
     }
 }
 
+// ------------------------------------------------------------------ sign in --
+/// Claude Code's executable: on PATH, else where its installer puts it.
+fn claude_exe() -> Option<PathBuf> {
+    let names: &[&str] = if cfg!(windows) {
+        &["claude.exe", "claude.cmd"]
+    } else {
+        &["claude"]
+    };
+    let on_path = std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .flat_map(|d| names.iter().map(move |n| d.join(n)))
+            .find(|p| p.is_file())
+    });
+    on_path.or_else(|| {
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))?;
+        names
+            .iter()
+            .map(|n| PathBuf::from(&home).join(".local").join("bin").join(n))
+            .find(|p| p.is_file())
+    })
+}
+
+/// Run Claude Code's own sign-in (`claude auth login`), which opens the
+/// browser to approve it and saves the new login where the widget reads it.
+/// On Windows it gets its own console window, so its progress and the
+/// sign-in link stay visible. Blocks until it finishes.
+fn run_sign_in() -> Result<(), String> {
+    let exe = claude_exe().ok_or("Claude Code isn't installed")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(["auth", "login", "--claudeai"]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x10;
+        cmd.creation_flags(CREATE_NEW_CONSOLE);
+    }
+    let st = cmd.status().map_err(|e| e.to_string())?;
+    if st.success() {
+        Ok(())
+    } else {
+        Err("sign-in didn't finish".into())
+    }
+}
+
 /// Runs the background fetcher. Cheap to query from the UI thread.
 pub struct Fetcher {
     shared: Arc<Mutex<(bool, Snapshot)>>,
     wake: Sender<()>,
+    signing_in: Arc<AtomicBool>,
+    /// Fetch on the next wake-up even within MIN_GAP (after signing in).
+    force: Arc<AtomicBool>,
 }
 
 impl Fetcher {
@@ -471,15 +529,20 @@ impl Fetcher {
                 Status::Off
             },
             limits: if enabled { load_cache() } else { None },
+            signing_in: false,
         };
         let shared = Arc::new(Mutex::new((enabled, first)));
         let (wake, rx) = mpsc::channel::<()>();
+        let force = Arc::new(AtomicBool::new(false));
         let s = shared.clone();
+        let f = force.clone();
         std::thread::spawn(move || {
             let mut last: Option<Instant> = None;
             loop {
                 let enabled = s.lock().map(|g| g.0).unwrap_or(false);
-                if enabled && last.is_none_or(|t| t.elapsed() >= MIN_GAP) {
+                let due =
+                    f.swap(false, Ordering::SeqCst) || last.is_none_or(|t| t.elapsed() >= MIN_GAP);
+                if enabled && due {
                     last = Some(Instant::now());
                     let now = Utc::now();
                     let status = match login() {
@@ -504,6 +567,7 @@ impl Fetcher {
                                     g.1 = Snapshot {
                                         status: Status::Ok,
                                         limits: Some(l),
+                                        signing_in: false,
                                     }
                                 }
                                 Err(st) => g.1.status = st,
@@ -517,11 +581,51 @@ impl Fetcher {
                 }
             }
         });
-        Fetcher { shared, wake }
+        Fetcher {
+            shared,
+            wake,
+            signing_in: Arc::new(AtomicBool::new(false)),
+            force,
+        }
     }
 
     pub fn snapshot(&self) -> Snapshot {
-        self.shared.lock().map(|g| g.1.clone()).unwrap_or_default()
+        let mut s = self.shared.lock().map(|g| g.1.clone()).unwrap_or_default();
+        s.signing_in = self.signing_in.load(Ordering::SeqCst);
+        s
+    }
+
+    /// Start Claude Code's sign-in in the background; when it finishes, ask
+    /// Anthropic for the limits again right away. Does nothing if one is
+    /// already running.
+    pub fn sign_in(&self) {
+        if self.signing_in.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (busy, force, wake, shared) = (
+            self.signing_in.clone(),
+            self.force.clone(),
+            self.wake.clone(),
+            self.shared.clone(),
+        );
+        std::thread::spawn(move || {
+            let result = run_sign_in();
+            busy.store(false, Ordering::SeqCst);
+            match result {
+                Ok(()) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.1.status = Status::Loading;
+                    }
+                }
+                Err(e) => {
+                    if let Ok(mut g) = shared.lock() {
+                        g.1.status = Status::Failed(e);
+                    }
+                }
+            }
+            force.store(true, Ordering::SeqCst);
+            let _ = wake.send(());
+        });
     }
 
     /// Ask again soon (e.g. the drawer was opened). Rate-limited.
@@ -535,6 +639,7 @@ impl Fetcher {
             g.1 = Snapshot {
                 status: if on { Status::Loading } else { Status::Off },
                 limits: if on { load_cache() } else { None },
+                signing_in: false,
             };
         }
         self.poke();
@@ -591,6 +696,7 @@ pub fn sample(now: DateTime<Utc>) -> Snapshot {
             ],
             fetched_at: now - chrono::Duration::minutes(2),
         }),
+        signing_in: false,
     }
 }
 

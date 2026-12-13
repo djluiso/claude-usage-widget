@@ -80,6 +80,10 @@ impl App {
                 self.limits.set_enabled(on && !self.demo);
                 self.tick();
             }
+            Some(Hit::SignIn) => {
+                self.limits.sign_in();
+                self.tick(); // shows "finish signing in" right away
+            }
             Some(Hit::ServiceStatus) => {
                 let on = !self.cfg.cfg.service_status;
                 self.cfg.cfg.service_status = on;

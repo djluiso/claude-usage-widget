@@ -12,6 +12,8 @@ pub(crate) enum Hit {
     Dock(&'static str),
     Startup,
     PlanLimits,
+    /// Run Claude Code's sign-in (its saved login expired).
+    SignIn,
     ServiceStatus,
     Refresh(u32),
     OpenTranscripts,

@@ -168,6 +168,11 @@ impl App {
                 self.last_scan = None; // show the change right away
                 self.tick();
             }
+            Hit::SignIn => {
+                self.limits.sign_in();
+                self.last_scan = None;
+                self.tick();
+            }
             Hit::ServiceStatus => {
                 self.cfg.cfg.service_status = !self.cfg.cfg.service_status;
                 self.cfg.save();

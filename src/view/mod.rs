@@ -171,6 +171,9 @@ pub(crate) fn draw_readout<'a>(
     };
     if let Some(p) = weekly {
         line2 = format!("{line2} · wk {p:.0}%");
+    } else if s.limits.needs_sign_in() {
+        // the plan limits stopped: Claude Code's sign-in needs renewing
+        line2 = format!("{line2} · sign in");
     }
     let probe = Canvas::new(1.0, 1.0, k, fonts);
     let tw = probe.tw(&line1, 13.0, SB).max(probe.tw(&line2, 11.0, R));
@@ -295,7 +298,7 @@ pub(crate) fn draw_panel<'a>(
     y += left_h[1] + gap;
     tiles(&mut c, th, s, pad, y, cw);
     y += left_h[2] + gap;
-    plan_limits(&mut c, th, s, pad, y, cw, left_h[3]);
+    plan_limits(&mut c, th, s, pad, y, cw, left_h[3], &mut hits);
     let x = pad + cw + gap;
     let mut y = top;
     week(&mut c, th, s, x, y, cw, right_h[0]);
@@ -469,9 +472,19 @@ const LIMITS_H: f32 = 150.0;
 /// "Plan limits": the session and weekly numbers Claude Code's `/usage`
 /// shows, fetched from Anthropic (they include the phone, web and other
 /// computers, which the transcripts can't see).
-fn plan_limits(c: &mut Canvas, th: &Theme, s: &Stats, x: f32, y: f32, w: f32, h: f32) {
+fn plan_limits(
+    c: &mut Canvas,
+    th: &Theme,
+    s: &Stats,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    hits: &mut settings::Hits,
+) {
     use crate::limits::Status;
     let snap = &s.limits;
+    let sign_in = snap.needs_sign_in() || snap.signing_in;
     let stale = matches!(
         snap.status,
         Status::Failed(_) | Status::Expired | Status::NoLogin
@@ -507,8 +520,8 @@ fn plan_limits(c: &mut Canvas, th: &Theme, s: &Stats, x: f32, y: f32, w: f32, h:
                 "to see your session and weekly limits here.",
             ],
             Status::Expired => &[
-                "Claude Code's saved login has expired and couldn't",
-                "be renewed. Sign in to Claude Code again.",
+                "Claude Code's sign-in on this computer has expired.",
+                "Click Sign in and approve it in your browser.",
             ],
             Status::Loading => &["Asking Anthropic for your plan limits…"],
             _ => &[
@@ -526,6 +539,9 @@ fn plan_limits(c: &mut Canvas, th: &Theme, s: &Stats, x: f32, y: f32, w: f32, h:
                 R,
                 "la",
             );
+        }
+        if sign_in {
+            sign_in_button(c, th, snap.signing_in, x + w - 16.0, y + h - 22.0, hits);
         }
         return;
     };
@@ -560,7 +576,10 @@ fn plan_limits(c: &mut Canvas, th: &Theme, s: &Stats, x: f32, y: f32, w: f32, h:
             "rm",
         );
     }
-    if !l.breakdown.is_empty() {
+    if sign_in {
+        // the saved numbers are getting old: offer the fix instead
+        sign_in_button(c, th, snap.signing_in, x + w - 16.0, y + h - 22.0, hits);
+    } else if !l.breakdown.is_empty() {
         let parts: Vec<String> = l
             .breakdown
             .iter()
@@ -570,6 +589,37 @@ fn plan_limits(c: &mut Canvas, th: &Theme, s: &Stats, x: f32, y: f32, w: f32, h:
         let t = c.fit(&t, 10.0, R, w - 32.0);
         c.text(lx, y + h - 20.0, &t, 10.0, th.text3, R, "lm");
     }
+}
+
+/// "Sign in" button, right-aligned at (right, cy): runs Claude Code's own
+/// sign-in. While it runs, a note says to finish in the browser instead.
+fn sign_in_button(
+    c: &mut Canvas,
+    th: &Theme,
+    busy: bool,
+    right: f32,
+    cy: f32,
+    hits: &mut settings::Hits,
+) {
+    if busy {
+        let t = "Finish signing in in your browser…";
+        c.text(right, cy, t, 11.0, th.text2, R, "rm");
+        return;
+    }
+    let label = "Sign in to Claude Code";
+    let bw = c.tw(label, 11.0, SB) + 24.0;
+    let (bx, bh) = (right - bw, 26.0);
+    c.rect(bx, cy - bh / 2.0, bw, bh, th.accent, 6.0);
+    c.text(
+        bx + bw / 2.0,
+        cy,
+        label,
+        11.0,
+        [255, 255, 255, 255],
+        SB,
+        "mm",
+    );
+    hits.push(([bx, cy - bh / 2.0, bw, bh], settings::Hit::SignIn));
 }
 
 /// Columns of the service row in the status card.
@@ -1002,5 +1052,45 @@ fn sessions(c: &mut Canvas, th: &Theme, s: &Stats, x: f32, y: f32, w: f32, h: f3
             R,
             "ra",
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::limits::Status;
+
+    fn readout_line2(s: &Stats) -> bool {
+        // the readout widens when "· sign in" is added
+        let fonts = Fonts::load();
+        let w_with = draw_readout(&fonts, &DARK, s, 1.0, false, false).pm.width();
+        let mut ok = crate::usage::sample_stats();
+        ok.limits.limits = None;
+        ok.limits.status = Status::Failed("offline".into());
+        let w_ok = draw_readout(&fonts, &DARK, &ok, 1.0, false, false)
+            .pm
+            .width();
+        w_with > w_ok
+    }
+
+    #[test]
+    fn expired_login_shows_sign_in_button_and_hint() {
+        let fonts = Fonts::load();
+        let mut s = crate::usage::sample_stats();
+        s.limits.status = Status::NoLogin;
+        s.limits.limits = None;
+        let (_, hits) = draw_panel(&fonts, &DARK, &s, 1.0, None, None);
+        assert!(hits.iter().any(|(_, h)| *h == settings::Hit::SignIn));
+        assert!(readout_line2(&s));
+
+        // while signing in: no button (a note says to finish in the browser)
+        s.limits.signing_in = true;
+        let (_, hits) = draw_panel(&fonts, &DARK, &s, 1.0, None, None);
+        assert!(!hits.iter().any(|(_, h)| *h == settings::Hit::SignIn));
+
+        // a working login: no button
+        let ok = crate::usage::sample_stats();
+        let (_, hits) = draw_panel(&fonts, &DARK, &ok, 1.0, None, None);
+        assert!(!hits.iter().any(|(_, h)| *h == settings::Hit::SignIn));
     }
 }

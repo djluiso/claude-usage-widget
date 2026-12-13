@@ -279,6 +279,12 @@ How it works, and what it touches:
   takes Claude Code's own refresh lock first and re-reads the login under it,
   so the two never renew at the same time. (Windows and Linux; on macOS the
   widget still waits for Claude Code to renew it.)
+- If the login can't be renewed (its refresh token expired too, for example
+  after the computer was off or asleep for a long stretch), the readout adds
+  "· sign in" and the Plan limits card shows a **Sign in to Claude Code**
+  button. It runs Claude Code's own `claude auth login`, which opens your
+  browser to approve it; once you do, the widget picks up the new login
+  right away. Approving in the browser is the one step it can't do for you.
 - That request is the one `/usage` makes. Anthropic doesn't document it, so it
   may change; the widget then falls back to the local estimate.
 - The last good numbers (percentages and reset times, never the login) are
